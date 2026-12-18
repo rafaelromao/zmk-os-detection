@@ -124,7 +124,7 @@ free of Zephyr headers so it can be read and edited on its own.
 | `ZMK_OS_DETECTION` | auto | On when a `zmk,os-detection` node exists. Central/unibody only. |
 | `ZMK_OS_DETECTION_USB` | `y` | Needs `ZMK_USB` and Zephyr's legacy USB stack. |
 | `ZMK_OS_DETECTION_BLE` | `y` | Needs `ZMK_BLE` and Zephyr's GATT authorization callback API. |
-| `ZMK_OS_DETECTION_BLE_SIGNAL` | `y` | Needs `ZMK_OS_DETECTION_BLE`. Accepts the host OS from a receiver between the keyboard and the computer; see below. |
+| `ZMK_OS_DETECTION_BLE_SIGNAL` | `y` | Needs `ZMK_OS_DETECTION_BLE`. Accepts the host OS from a receiver between the keyboard and the computer; see "Behind a receiver" above. |
 | `ZMK_OS_DETECTION_USB_SETTLE_MS` | 200 | Quiet time before the USB guess is read. |
 | `ZMK_OS_DETECTION_BLE_SETTLE_MS` | 1000 | Same, for BLE. Longer because discovery is slower. |
 
