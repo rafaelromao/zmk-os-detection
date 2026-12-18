@@ -60,6 +60,7 @@ config ZMK_OS_DETECTION_BLE
  bool "Fingerprint the host's GATT service discovery"
  default y
  depends on ZMK_BLE
+ select BT_GATT_AUTHORIZATION_CUSTOM
  help
    Counts which characteristics the host reads while discovering services.
    A BlueZ desktop reads GAP Appearance and the DIS PnP ID on top of the HID

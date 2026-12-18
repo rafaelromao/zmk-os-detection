@@ -30,114 +30,143 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 /*
- * Zephyr 3.5 has no GATT authorization callback -- BT_GATT_AUTHORIZATION_CUSTOM
- * arrived later -- so reads are watched the same way setup packets are, by
- * wrapping the function they all pass through. bt_gatt_attr_read() is public
- * and is what every attribute of interest hands its value to: the HID report
- * map and HIDS info in ZMK's own hog.c, GAP Appearance in the host's gatt.c,
- * the DIS PnP ID in dis.c.
- *
- * It is called for a great deal else besides, including battery level polls
- * that never stop, so the cost of a miss has to stay at one UUID compare --
- * hence the settled latch below rather than reclassifying per read.
+ * Observe reads at ATT authorization, after Zephyr checks permissions.
+ * GAP Appearance and bt_gatt_attr_read() live in the same translation unit,
+ * so a linker wrapper around bt_gatt_attr_read() misses Appearance reads.
  */
 
-struct profile_state {
+struct connection_state {
+    struct bt_conn *conn;
     struct zmk_os_ble_stats stats;
     struct k_work_delayable settle;
-    uint8_t index;
+    int64_t last_read;
+    bool pending;
     bool settled;
 };
 
-static struct profile_state profiles[ZMK_BLE_PROFILE_COUNT];
-
-static int profile_for(struct bt_conn *conn) {
-    if (conn == NULL) {
-        return -1;
-    }
-    return zmk_ble_profile_index(bt_conn_get_dst(conn));
-}
+static struct connection_state connections[CONFIG_BT_MAX_CONN];
+static struct k_spinlock lock;
 
 static void settle_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-    struct profile_state *p = CONTAINER_OF(dwork, struct profile_state, settle);
+    struct connection_state *state = CONTAINER_OF(dwork, struct connection_state, settle);
+    k_spinlock_key_t key = k_spin_lock(&lock);
 
-    /* Latch before classifying: everything arriving from here on is ordinary
-     * traffic, not discovery, and must not reopen the question. */
-    p->settled = true;
-
-    enum zmk_os detected = zmk_os_classify_ble(&p->stats);
-    LOG_DBG("os detection: ble profile=%u report_map=%u hids_info=%u pnp=%u appearance=%u "
-            "mtu=%u -> os=%d",
-            p->index, p->stats.report_map, p->stats.hids_info, p->stats.pnp_id,
-            p->stats.appearance, p->stats.att_mtu, detected);
-    zmk_os_detection_report_ble(p->index, detected);
-}
-
-static void observe(struct bt_conn *conn, const struct bt_gatt_attr *attr) {
-    int index = profile_for(conn);
-    if (index < 0 || index >= ZMK_BLE_PROFILE_COUNT) {
+    if (!state->pending) {
+        k_spin_unlock(&lock, key);
         return;
     }
 
-    struct profile_state *p = &profiles[index];
-    if (p->settled || attr == NULL) {
+    /* A new read can race with a settle handler that has already started. */
+    int64_t remaining = state->last_read + CONFIG_ZMK_OS_DETECTION_BLE_SETTLE_MS - k_uptime_get();
+    if (remaining > 0) {
+        k_work_reschedule(&state->settle, K_MSEC(remaining));
+        k_spin_unlock(&lock, key);
+        return;
+    }
+
+    int profile = zmk_ble_profile_index(bt_conn_get_dst(state->conn));
+    if (profile < 0 || profile >= ZMK_BLE_PROFILE_COUNT) {
+        /* Keep early discovery reads until ZMK assigns this peer a profile. */
+        k_spin_unlock(&lock, key);
+        return;
+    }
+
+    state->pending = false;
+    state->settled = true;
+    const struct zmk_os_ble_stats stats = state->stats;
+    enum zmk_os detected = zmk_os_classify_ble(&stats);
+    zmk_os_detection_report_ble(profile, detected);
+    k_spin_unlock(&lock, key);
+
+    LOG_DBG("os detection: ble profile=%d report_map=%u hids_info=%u pnp=%u appearance=%u "
+            "mtu=%u -> os=%d",
+            profile, stats.report_map, stats.hids_info, stats.pnp_id, stats.appearance,
+            stats.att_mtu, detected);
+}
+
+static void observe(struct bt_conn *conn, const struct bt_gatt_attr *attr) {
+    struct connection_state *state = &connections[bt_conn_index(conn)];
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    if (state->conn != conn || state->settled) {
+        k_spin_unlock(&lock, key);
         return;
     }
 
     if (bt_uuid_cmp(attr->uuid, BT_UUID_HIDS_REPORT_MAP) == 0) {
-        p->stats.report_map++;
+        state->stats.report_map++;
     } else if (bt_uuid_cmp(attr->uuid, BT_UUID_HIDS_INFO) == 0) {
-        p->stats.hids_info++;
+        state->stats.hids_info++;
     } else if (bt_uuid_cmp(attr->uuid, BT_UUID_DIS_PNP_ID) == 0) {
-        p->stats.pnp_id++;
+        state->stats.pnp_id++;
     } else if (bt_uuid_cmp(attr->uuid, BT_UUID_GAP_APPEARANCE) == 0) {
-        p->stats.appearance++;
+        state->stats.appearance++;
     } else {
-        /* Not a signal, and deliberately not a reason to restart the debounce:
-         * a host that polls battery level forever would otherwise never let
-         * the verdict settle. */
+        k_spin_unlock(&lock, key);
         return;
     }
 
-    k_work_reschedule(&p->settle, K_MSEC(CONFIG_ZMK_OS_DETECTION_BLE_SETTLE_MS));
+    state->pending = true;
+    state->last_read = k_uptime_get();
+    k_work_reschedule(&state->settle, K_MSEC(CONFIG_ZMK_OS_DETECTION_BLE_SETTLE_MS));
+    k_spin_unlock(&lock, key);
 }
 
-ssize_t __real_bt_gatt_attr_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-                                 uint16_t buf_len, uint16_t offset, const void *value,
-                                 uint16_t value_len);
-
-ssize_t __wrap_bt_gatt_attr_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf,
-                                 uint16_t buf_len, uint16_t offset, const void *value,
-                                 uint16_t value_len) {
+static bool observe_read(struct bt_conn *conn, const struct bt_gatt_attr *attr) {
     observe(conn, attr);
-    return __real_bt_gatt_attr_read(conn, attr, buf, buf_len, offset, value, value_len);
+    return true;
 }
+
+static const struct bt_gatt_authorization_cb authorization = {
+    .read_authorize = observe_read,
+};
 
 static void on_connected(struct bt_conn *conn, uint8_t err) {
-    if (err) {
+    struct bt_conn_info info;
+    if (err || bt_conn_get_info(conn, &info) || info.role != BT_CONN_ROLE_PERIPHERAL) {
         return;
     }
-    int index = profile_for(conn);
-    if (index < 0 || index >= ZMK_BLE_PROFILE_COUNT) {
-        return;
-    }
+    struct connection_state *state = &connections[bt_conn_index(conn)];
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    state->conn = conn;
+    state->settled = false;
+    k_spin_unlock(&lock, key);
+}
 
-    /* A reconnect is a fresh discovery, and may be a host that has been
-     * reinstalled since. Start the count over. */
-    struct profile_state *p = &profiles[index];
-    k_work_cancel_delayable(&p->settle);
-    memset(&p->stats, 0, sizeof(p->stats));
-    p->settled = false;
+static void clear_discovery(struct bt_conn *conn, bool disconnected) {
+    struct connection_state *state = &connections[bt_conn_index(conn)];
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    if (state->conn == conn) {
+        k_work_cancel_delayable(&state->settle);
+        memset(&state->stats, 0, sizeof(state->stats));
+        state->pending = false;
+        if (disconnected) {
+            state->conn = NULL;
+        }
+    }
+    k_spin_unlock(&lock, key);
 }
 
 static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
-    int index = profile_for(conn);
-    if (index < 0 || index >= ZMK_BLE_PROFILE_COUNT) {
+    clear_discovery(conn, true);
+}
+
+static void on_pairing_complete(struct bt_conn *conn, bool bonded) {
+    if (!bonded) {
+        clear_discovery(conn, false);
         return;
     }
-    /* Do not let a pending settle fire against a profile that has gone. */
-    k_work_cancel_delayable(&profiles[index].settle);
+    struct connection_state *state = &connections[bt_conn_index(conn)];
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    if (state->conn == conn && state->pending) {
+        /* Let ZMK's pairing callback publish the profile before resolving it. */
+        k_work_reschedule(&state->settle, K_MSEC(CONFIG_ZMK_OS_DETECTION_BLE_SETTLE_MS));
+    }
+    k_spin_unlock(&lock, key);
+}
+
+static void on_pairing_failed(struct bt_conn *conn, enum bt_security_err reason) {
+    clear_discovery(conn, false);
 }
 
 static struct bt_conn_cb conn_cb = {
@@ -145,14 +174,20 @@ static struct bt_conn_cb conn_cb = {
     .disconnected = on_disconnected,
 };
 
+static struct bt_conn_auth_info_cb auth_cb = {
+    .pairing_complete = on_pairing_complete,
+    .pairing_failed = on_pairing_failed,
+};
+
 /* Recorded for the log line only -- a possible future signal, since Apple and
  * BlueZ hosts negotiate different maximums, but not one this module acts on. */
 static void on_mtu_updated(struct bt_conn *conn, uint16_t tx, uint16_t rx) {
-    int index = profile_for(conn);
-    if (index < 0 || index >= ZMK_BLE_PROFILE_COUNT) {
-        return;
+    struct connection_state *state = &connections[bt_conn_index(conn)];
+    k_spinlock_key_t key = k_spin_lock(&lock);
+    if (state->conn == conn) {
+        state->stats.att_mtu = rx;
     }
-    profiles[index].stats.att_mtu = rx;
+    k_spin_unlock(&lock, key);
 }
 
 static struct bt_gatt_cb gatt_cb = {
@@ -160,13 +195,17 @@ static struct bt_gatt_cb gatt_cb = {
 };
 
 static int os_detection_ble_init(void) {
-    for (uint8_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
-        profiles[i].index = i;
-        k_work_init_delayable(&profiles[i].settle, settle_work_handler);
+    for (size_t i = 0; i < ARRAY_SIZE(connections); i++) {
+        k_work_init_delayable(&connections[i].settle, settle_work_handler);
     }
     bt_conn_cb_register(&conn_cb);
+    bt_conn_auth_info_cb_register(&auth_cb);
     bt_gatt_cb_register(&gatt_cb);
-    return 0;
+    int err = bt_gatt_authorization_cb_register(&authorization);
+    if (err) {
+        LOG_ERR("OS detection could not register its GATT read observer (%d)", err);
+    }
+    return err;
 }
 
 SYS_INIT(os_detection_ble_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
