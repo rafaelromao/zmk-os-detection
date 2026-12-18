@@ -78,6 +78,82 @@ static void ble_linux(struct zmk_os_ble_stats *s) {
     s->att_mtu = 517;
 }
 
+/* --- signal ------------------------------------------------------------- */
+
+static void check_bool(const char *what, bool got, bool want) {
+    if (got == want) {
+        printf("  ok    %-42s -> %s\n", what, got ? "yes" : "no");
+        return;
+    }
+    printf("  FAIL  %-42s -> %s (wanted %s)\n", what, got ? "yes" : "no", want ? "yes" : "no");
+    failures++;
+}
+
+/*
+ * A receiver between the keyboard and the computer (the Universal Dongle)
+ * tells the keyboard which OS the computer behind it runs. From the keyboard's
+ * side that host is the receiver, so its own fingerprint says nothing about the
+ * computer: the signal has to outrank it -- and has to leave every direct host
+ * exactly as it was before a signal existed.
+ */
+static void test_signal(void) {
+    static const uint8_t dongle[ZMK_OS_SIGNAL_PEER_LEN] = {1, 2, 3, 4, 5, 6, 7};
+    static const uint8_t other[ZMK_OS_SIGNAL_PEER_LEN] = {7, 6, 5, 4, 3, 2, 1};
+    static const uint8_t cleared[ZMK_OS_SIGNAL_PEER_LEN] = {0};
+    const enum zmk_os all[] = {ZMK_OS_UNKNOWN, ZMK_OS_MACOS, ZMK_OS_LINUX};
+    struct zmk_os_signal s;
+    enum zmk_os decoded = ZMK_OS_LINUX;
+
+    /* The wire values are those of enum zmk_os, so a receiver and this module
+     * cannot disagree through a translation table. */
+    check_bool("wire 0 is accepted", zmk_os_signal_decode(0, &decoded), true);
+    check("wire 0 means unknown", decoded, ZMK_OS_UNKNOWN);
+    check_bool("wire 1 is accepted", zmk_os_signal_decode(1, &decoded), true);
+    check("wire 1 means macos", decoded, ZMK_OS_MACOS);
+    check_bool("wire 2 is accepted", zmk_os_signal_decode(2, &decoded), true);
+    check("wire 2 means linux", decoded, ZMK_OS_LINUX);
+    check_bool("wire 3 is rejected", zmk_os_signal_decode(3, &decoded), false);
+    check_bool("wire 255 is rejected", zmk_os_signal_decode(255, &decoded), false);
+
+    /* Nothing was ever written: a direct host is judged by its fingerprint
+     * alone, whatever that is. */
+    memset(&s, 0, sizeof(s));
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        check("no signal: fingerprint passes through", zmk_os_resolve(&s, dongle, all[i]),
+              all[i]);
+    }
+
+    check_bool("first write is a change", zmk_os_signal_store(&s, dongle, ZMK_OS_MACOS), true);
+    check("signal outranks the fingerprint", zmk_os_resolve(&s, dongle, ZMK_OS_LINUX),
+          ZMK_OS_MACOS);
+    check_bool("the same write again is no change", zmk_os_signal_store(&s, dongle, ZMK_OS_MACOS),
+               false);
+
+    /* The receiver saying "I do not know" must not hand the decision back to
+     * the receiver's own fingerprint, which describes the receiver. */
+    check_bool("unknown after macos is a change", zmk_os_signal_store(&s, dongle, ZMK_OS_UNKNOWN),
+               true);
+    check("unknown signal does not fall back", zmk_os_resolve(&s, dongle, ZMK_OS_LINUX),
+          ZMK_OS_UNKNOWN);
+
+    /* The profile was cleared and given to another host: the old signal
+     * belongs to the old peer and must not describe the new one. */
+    zmk_os_signal_store(&s, dongle, ZMK_OS_LINUX);
+    check("signal ignored for a different peer", zmk_os_resolve(&s, other, ZMK_OS_MACOS),
+          ZMK_OS_MACOS);
+    check("signal ignored once the profile is cleared", zmk_os_resolve(&s, cleared, ZMK_OS_MACOS),
+          ZMK_OS_MACOS);
+    check("signal is back with its own peer", zmk_os_resolve(&s, dongle, ZMK_OS_MACOS),
+          ZMK_OS_LINUX);
+
+    check_bool("a new peer's write replaces the old", zmk_os_signal_store(&s, other, ZMK_OS_MACOS),
+               true);
+    check("and now speaks for the new peer", zmk_os_resolve(&s, other, ZMK_OS_LINUX),
+          ZMK_OS_MACOS);
+    check("and no longer for the old one", zmk_os_resolve(&s, dongle, ZMK_OS_LINUX),
+          ZMK_OS_LINUX);
+}
+
 int main(void) {
     struct zmk_os_usb_stats u;
     struct zmk_os_ble_stats b;
@@ -126,6 +202,9 @@ int main(void) {
     b.report_map = 1;
     b.appearance = 1;
     check("appearance without pnp id", zmk_os_classify_ble(&b), ZMK_OS_LINUX);
+
+    printf("signal:\n");
+    test_signal();
 
     printf("\n%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

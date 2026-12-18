@@ -64,6 +64,45 @@ committing to an answer.
 - **The BLE rule is much weaker than the USB one.** Confirm it against your
   own machines before trusting it -- see below.
 
+## Behind a receiver: the signal
+
+A receiver such as the [Universal Dongle](https://github.com/rafaelromao/universal-dongle)
+is the keyboard's only Bluetooth host. Everything above then describes the
+*receiver*, which looks the same whichever computer is plugged into it, so the
+fingerprint can never tell Linux from macOS. The receiver can see the computer
+(it is the USB device), so it says what it saw: it writes one byte to a
+characteristic this module adds to the keyboard.
+
+| | |
+| --- | --- |
+| Service UUID | `a559f391-f76f-470c-a6de-210f097cec9e` |
+| Characteristic UUID | `7a6c1df8-25a8-484a-b459-8fde245f5868` |
+| Properties | write and write without response; **no read**; encrypted link required |
+| Value | exactly one byte, the value of `enum zmk_os`: `0` unknown, `1` macOS, `2` Linux |
+
+Any other length, offset or value is refused. A write that arrives before ZMK
+has put the sender's address in a profile is refused with `Unlikely Error`
+(ZMK's own HID LED write does the same); write again.
+
+- **The signal outranks the fingerprint, per profile.** A profile that never
+  receives one -- every computer connected directly -- is judged by its
+  fingerprint exactly as before. Nothing changes for those links.
+- **"Unknown" stays unknown.** A `0` does not hand the decision back to the
+  fingerprint, which describes the receiver. The layer is left as it was.
+- **A signal belongs to the peer that wrote it.** If the profile is cleared and
+  paired to another host, the old answer is ignored for it.
+- **Nothing is cleared on disconnect.** The receiver should write on every
+  connect; until it does, the last answer it gave stands, so the layer does not
+  flip for the receiver's sake and flip back.
+- **Cost.** One small GATT service. A host that caches the keyboard's GATT
+  database rediscovers it once; nothing has to be paired again. Turn it off
+  with `CONFIG_ZMK_OS_DETECTION_BLE_SIGNAL=n`.
+
+To try it without a receiver, pair a BLE tool such as nRF Connect with the
+keyboard and write `01` or `02` to the characteristic; the layer should follow.
+(Host-side tests cover the write handler and the rules; this has not been run
+against a real receiver yet.)
+
 ## Confirming the fingerprints
 
 Both classifiers log their raw counts at debug level every time they settle:
@@ -85,6 +124,7 @@ free of Zephyr headers so it can be read and edited on its own.
 | `ZMK_OS_DETECTION` | auto | On when a `zmk,os-detection` node exists. Central/unibody only. |
 | `ZMK_OS_DETECTION_USB` | `y` | Needs `ZMK_USB` and Zephyr's legacy USB stack. |
 | `ZMK_OS_DETECTION_BLE` | `y` | Needs `ZMK_BLE` and Zephyr's GATT authorization callback API. |
+| `ZMK_OS_DETECTION_BLE_SIGNAL` | `y` | Needs `ZMK_OS_DETECTION_BLE`. Accepts the host OS from a receiver between the keyboard and the computer; see below. |
 | `ZMK_OS_DETECTION_USB_SETTLE_MS` | 200 | Quiet time before the USB guess is read. |
 | `ZMK_OS_DETECTION_BLE_SETTLE_MS` | 1000 | Same, for BLE. Longer because discovery is slower. |
 
