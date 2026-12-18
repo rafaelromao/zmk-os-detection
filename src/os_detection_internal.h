@@ -82,8 +82,84 @@ static inline enum zmk_os zmk_os_classify_ble(const struct zmk_os_ble_stats *s) 
     return ZMK_OS_UNKNOWN;
 }
 
+/* --- signal ------------------------------------------------------------ */
+
+/*
+ * A receiver between the keyboard and the computer -- the Universal Dongle --
+ * is the keyboard's only BLE host, so the fingerprint above describes the
+ * receiver, never the computer behind it. The receiver can see the computer
+ * (it is the USB device) and says what it saw by writing one byte to a
+ * characteristic this module exposes. That byte is a *signal*: it outranks the
+ * fingerprint for the profile it came in on, and a profile that never receives
+ * one is judged by its fingerprint exactly as before.
+ *
+ * Wire format, version 1: one byte, the value of enum zmk_os.
+ *     0  the receiver does not know (yet)
+ *     1  macOS
+ *     2  Linux
+ * Any other value, and any other length, is refused.
+ */
+#include <string.h>
+
+#define ZMK_OS_SIGNAL_PEER_LEN 7 /* sizeof(bt_addr_le_t): type + 6 address bytes */
+
+static inline bool zmk_os_signal_decode(uint8_t wire, enum zmk_os *os) {
+    switch (wire) {
+    case ZMK_OS_UNKNOWN:
+    case ZMK_OS_MACOS:
+    case ZMK_OS_LINUX:
+        *os = (enum zmk_os)wire;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * The last signal written for one profile, and the peer that wrote it. A
+ * profile can be cleared and paired to a different host; the old receiver's
+ * answer must not follow it there, so a signal only counts while the profile
+ * still belongs to the peer that sent it. Nothing is cleared on disconnect:
+ * the receiver writes again on every connect, and until it does, the answer it
+ * last gave is the best one -- falling back to the fingerprint in that gap
+ * would flip the layer for the receiver's own sake and flip it back.
+ */
+struct zmk_os_signal {
+    uint8_t peer[ZMK_OS_SIGNAL_PEER_LEN];
+    bool present;
+    enum zmk_os os;
+};
+
+/* Returns whether this changes what the profile resolves to. */
+static inline bool zmk_os_signal_store(struct zmk_os_signal *s, const uint8_t *peer,
+                                       enum zmk_os os) {
+    bool changed = !s->present || s->os != os || memcmp(s->peer, peer, sizeof(s->peer)) != 0;
+    memcpy(s->peer, peer, sizeof(s->peer));
+    s->present = true;
+    s->os = os;
+    return changed;
+}
+
+/*
+ * What to believe for a profile whose current peer is `peer`. A valid signal
+ * wins outright -- including "unknown", which must not hand the decision back
+ * to a fingerprint that describes the receiver. Without one, the fingerprint
+ * passes through untouched, so a directly connected host behaves as it always
+ * did.
+ */
+static inline enum zmk_os zmk_os_resolve(const struct zmk_os_signal *s, const uint8_t *peer,
+                                         enum zmk_os fingerprint) {
+    if (s->present && memcmp(s->peer, peer, sizeof(s->peer)) == 0) {
+        return s->os;
+    }
+    return fingerprint;
+}
+
 /* --- reporting --------------------------------------------------------- */
 
 /* Called by a transport once its fingerprint has gone quiet. */
 void zmk_os_detection_report_usb(enum zmk_os detected);
 void zmk_os_detection_report_ble(uint8_t profile_index, enum zmk_os detected);
+
+/* Called when a receiver writes the signal characteristic for a profile. */
+void zmk_os_detection_report_signal(uint8_t profile_index, const uint8_t *peer, enum zmk_os os);
