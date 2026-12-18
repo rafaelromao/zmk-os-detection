@@ -23,6 +23,5 @@ if(CONFIG_ZMK_OS_DETECTION)
 
   if(CONFIG_ZMK_OS_DETECTION_BLE)
     target_sources(app PRIVATE src/os_detection_ble.c)
-    zephyr_ld_options(-Wl,--wrap=bt_gatt_attr_read)
   endif()
 endif()

@@ -84,9 +84,14 @@ free of Zephyr headers so it can be read and edited on its own.
 | --- | --- | --- |
 | `ZMK_OS_DETECTION` | auto | On when a `zmk,os-detection` node exists. Central/unibody only. |
 | `ZMK_OS_DETECTION_USB` | `y` | Needs `ZMK_USB` and Zephyr's legacy USB stack. |
-| `ZMK_OS_DETECTION_BLE` | `y` | Needs `ZMK_BLE`. |
+| `ZMK_OS_DETECTION_BLE` | `y` | Needs `ZMK_BLE` and Zephyr's GATT authorization callback API. |
 | `ZMK_OS_DETECTION_USB_SETTLE_MS` | 200 | Quiet time before the USB guess is read. |
 | `ZMK_OS_DETECTION_BLE_SETTLE_MS` | 1000 | Same, for BLE. Longer because discovery is slower. |
+
+BLE detection observes reads through Zephyr's GATT authorization callback
+without changing read or write permissions. Zephyr accepts one authorization
+handler, so disable BLE detection if another module needs that callback. A
+bonded host that reuses its cached GATT discovery may send no fingerprint.
 
 ### A note on `CONFIG_USB_DEVICE_BOS`
 
