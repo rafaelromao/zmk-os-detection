@@ -23,5 +23,9 @@ if(CONFIG_ZMK_OS_DETECTION)
 
   if(CONFIG_ZMK_OS_DETECTION_BLE)
     target_sources(app PRIVATE src/os_detection_ble.c)
+
+    if(CONFIG_ZMK_OS_DETECTION_BLE_SIGNAL)
+      target_sources(app PRIVATE src/os_detection_signal.c)
+    endif()
   endif()
 endif()

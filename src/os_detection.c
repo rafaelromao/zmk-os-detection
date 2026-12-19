@@ -59,6 +59,25 @@ static enum zmk_os usb_detected = ZMK_OS_UNKNOWN;
 static enum zmk_os ble_detected[ZMK_BLE_PROFILE_COUNT];
 #endif
 
+#if IS_ENABLED(CONFIG_ZMK_OS_DETECTION_BLE_SIGNAL)
+/*
+ * Written from the Bluetooth thread (the GATT write) and read from the system
+ * workqueue (apply), so the slot -- a peer address and an answer that have to
+ * be seen together -- is guarded.
+ */
+static struct zmk_os_signal ble_signal[ZMK_BLE_PROFILE_COUNT];
+static struct k_spinlock ble_signal_lock;
+
+static enum zmk_os ble_resolve(uint8_t profile) {
+    const bt_addr_le_t *peer = zmk_ble_profile_address(profile);
+    k_spinlock_key_t key = k_spin_lock(&ble_signal_lock);
+    enum zmk_os os = zmk_os_resolve(&ble_signal[profile], (const uint8_t *)peer,
+                                    ble_detected[profile]);
+    k_spin_unlock(&ble_signal_lock, key);
+    return os;
+}
+#endif
+
 /*
  * Reading the answer off the *selected* endpoint, rather than off whichever
  * transport last reported, is what keeps a USB fingerprint from being applied
@@ -80,7 +99,11 @@ enum zmk_os zmk_os_detection_current(void) {
         if (endpoint.ble.profile_index >= ZMK_BLE_PROFILE_COUNT) {
             return ZMK_OS_UNKNOWN;
         }
+#if IS_ENABLED(CONFIG_ZMK_OS_DETECTION_BLE_SIGNAL)
+        return ble_resolve(endpoint.ble.profile_index);
+#else
         return ble_detected[endpoint.ble.profile_index];
+#endif
 #endif
     default:
         return ZMK_OS_UNKNOWN;
@@ -160,6 +183,20 @@ void zmk_os_detection_report_ble(uint8_t profile_index, enum zmk_os detected) {
     }
     ble_detected[profile_index] = detected;
     schedule_apply();
+#endif
+}
+
+void zmk_os_detection_report_signal(uint8_t profile_index, const uint8_t *peer, enum zmk_os os) {
+#if IS_ENABLED(CONFIG_ZMK_OS_DETECTION_BLE_SIGNAL)
+    if (profile_index >= ZMK_BLE_PROFILE_COUNT) {
+        return;
+    }
+    k_spinlock_key_t key = k_spin_lock(&ble_signal_lock);
+    bool changed = zmk_os_signal_store(&ble_signal[profile_index], peer, os);
+    k_spin_unlock(&ble_signal_lock, key);
+    if (changed) {
+        schedule_apply();
+    }
 #endif
 }
 
